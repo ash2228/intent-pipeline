@@ -192,3 +192,23 @@ def test_a_failing_brand_does_not_affect_the_others(monkeypatch):
     assert started["PTS"].result(timeout=5) is None
     with pytest.raises(RuntimeError):
         started["BBB"].result(timeout=5)
+
+
+# ---------------- path stage: never sorts event_sequence in the sort buffer ----------------
+
+def _path_cursor(has_index):
+    return ScriptCursor(rows_for={"index_name = 'idx_session_start'": [{"n": 1 if has_index else 0}]})
+
+
+def test_the_path_stage_reads_sessions_in_index_order_without_a_sort():
+    cursor = _path_cursor(True)
+    rollups._rollup_behavioral_path_daily(cursor, Conn(), [date(2026, 11, 11)])
+    reads = [sql for sql, _ in cursor.calls if "event_sequence" in sql and "FROM intent_sessions" in sql]
+    assert reads and all("FROM intent_sessions FORCE INDEX (idx_session_start)" in sql for sql in reads)
+
+
+def test_the_path_stage_still_runs_where_the_index_does_not_exist():
+    cursor = _path_cursor(False)
+    rollups._rollup_behavioral_path_daily(cursor, Conn(), [date(2026, 11, 11)])
+    reads = [sql for sql, _ in cursor.calls if "event_sequence" in sql and "FROM intent_sessions" in sql]
+    assert reads and not any("FORCE INDEX" in sql for sql in reads)

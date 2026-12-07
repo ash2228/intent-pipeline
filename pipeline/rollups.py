@@ -1666,9 +1666,29 @@ def _rollup_product_intent_daily(
 # ---------------------------
 # Rollup 5: behavioral_path_daily
 # ---------------------------
+def _session_order_hint(cursor) -> str:
+    """FORCE INDEX (idx_session_start) when the table has it. Its entries are already in (session_start, id) order,
+    the order the path stage pages in, so MySQL never sorts. Left to itself the optimizer sometimes picks the wider
+    idx_intent_scan_cover for a day and then sorts the rows, event_sequence JSON included, in the sort buffer; one
+    long session is then enough for "1038 Out of sort memory", which failed BBB's path rollup every run from 11 Nov
+    and kept its watermark from advancing."""
+    try:
+        cursor.execute(
+            "SELECT COUNT(*) AS n FROM information_schema.statistics WHERE table_schema = DATABASE() "
+            "AND table_name = 'intent_sessions' AND index_name = 'idx_session_start'")
+        rows = cursor.fetchall()
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    found = rows[0].get("n") if isinstance(rows[0], dict) else rows[0][0]
+    return "FORCE INDEX (idx_session_start)" if found else ""
+
+
 def _rollup_behavioral_path_daily(cursor, connection, dates: List[date], source: Optional[_Source] = None) -> Dict[str, int]:
     started_at = time.monotonic()
     has_first_event = _path_first_event_present(cursor)
+    order_hint = _session_order_hint(cursor)
     total_scanned = 0
     total_generated = 0
     total_upserted = 0
@@ -1688,10 +1708,10 @@ def _rollup_behavioral_path_daily(cursor, connection, dates: List[date], source:
             limit = min(ROLLUP_PATH_CHUNK, ROLLUP_MAX_SESSIONS_PER_DATE - day_total)
             if last_key is None:
                 cursor.execute(
-                    """
+                    f"""
                     SELECT id, session_start, session_id, actor_id, event_sequence, add_to_cart_count,
                            checkout_started_count
-                    FROM intent_sessions
+                    FROM intent_sessions {order_hint}
                     WHERE session_start >= %s AND session_start < %s
                     ORDER BY session_start, id
                     LIMIT %s
@@ -1700,10 +1720,10 @@ def _rollup_behavioral_path_daily(cursor, connection, dates: List[date], source:
                 )
             else:
                 cursor.execute(
-                    """
+                    f"""
                     SELECT id, session_start, session_id, actor_id, event_sequence, add_to_cart_count,
                            checkout_started_count
-                    FROM intent_sessions
+                    FROM intent_sessions {order_hint}
                     WHERE session_start >= %s AND session_start < %s
                           AND (session_start > %s OR (session_start = %s AND id > %s))
                     ORDER BY session_start, id
