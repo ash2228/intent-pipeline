@@ -56,6 +56,24 @@ ROLLUP_OVERLAP = timedelta(hours=1)
 ROLLUP_DEFAULT_LOOKBACK = timedelta(hours=6)
 ROLLUP_MAX_WINDOW_DAYS = 31
 
+# Catch-up. A brand that fell behind (its watermark is days old) recomputes at most this many days per run, oldest
+# first, and its watermark moves to the end of what it finished. A long backlog is then worked off over a few runs;
+# before, every run tried the whole backlog at once, could never finish in time, and so never advanced.
+ROLLUP_MAX_DAYS_PER_RUN = max(1, int(os.environ.get("INTENT_ROLLUP_MAX_DAYS_PER_RUN", "3") or 3))
+# Each brand's run has its own time budget. When it runs out, the statement in flight is cancelled on the server
+# (KILL QUERY from a second connection, which also releases its locks), the remaining stages are skipped and the
+# window is retried next run. Other brands are not affected (see pipeline/orchestration.py).
+ROLLUP_BRAND_TIMEOUT_S = float(os.environ.get("INTENT_ROLLUP_BRAND_TIMEOUT_S", "600") or 600)
+# Transaction isolation of the rollup connection. Under REPEATABLE READ with binlog_format=ROW, a
+# CREATE ... AS SELECT or INSERT ... SELECT locks every row it reads until it ends: the 28-day temp-table copy held
+# millions of row locks on behavioral_events for minutes and the Kafka consumer's inserts queued behind them.
+# READ COMMITTED makes those reads non-locking. "DEFAULT" keeps the server's setting.
+ROLLUP_ISOLATION = os.environ.get("INTENT_ROLLUP_ISOLATION", "READ COMMITTED").strip().upper()
+_ISOLATION_LEVELS = {"READ COMMITTED", "REPEATABLE READ", "READ UNCOMMITTED", "SERIALIZABLE"}
+# The client gave up (read timeout, server gone, lost connection). The statement may still be running on the
+# server: it is cancelled, and the run stops, since the connection is unusable.
+_LOST_CONNECTION_ERRNOS = {2006, 2013, 2055}
+
 CLICK_VALUE_MAX_LEN = 60
 _VALUE_EXCLUDED_TAGS = {"input", "textarea", "select"}
 
@@ -388,6 +406,98 @@ def _ensure_all_rollup_tables(cursor, connection) -> None:
 
 
 # ---------------------------
+# Per-brand isolation, time budget and server-side cancellation
+# ---------------------------
+class _ConnectionLost(Exception):
+    """The client lost the connection in the middle of a statement; the run cannot continue on it."""
+
+
+def _is_lost_connection(exc: BaseException) -> bool:
+    return getattr(exc, "errno", None) in _LOST_CONNECTION_ERRNOS
+
+
+def _connection_id(cursor) -> Optional[int]:
+    try:
+        cursor.execute("SELECT CONNECTION_ID() AS id")
+        rows = cursor.fetchall()
+    except Exception:
+        return None
+    if not rows:
+        return None
+    value = rows[0].get("id") if isinstance(rows[0], dict) else rows[0][0]
+    return int(value) if value is not None else None
+
+
+def _cancel_server_query(brand_index: int, brand_label: str, connection_id: Optional[int], reason: str) -> None:
+    """KILL QUERY on the brand's rollup connection, from a second connection. Cancels the statement it is running
+    (and releases that statement's locks); a connection with nothing running is left as it is."""
+    if connection_id is None:
+        logger.warning("[rollup] brand=%s %s; connection id unknown, nothing cancelled", brand_label, reason)
+        return
+    try:
+        with get_db_cursor(brand_index) as (cursor, _connection):
+            cursor.execute(f"KILL QUERY {int(connection_id)}")
+        logger.warning("[rollup] brand=%s %s; cancelled the statement of connection %s on the server",
+                       brand_label, reason, connection_id)
+    except Exception as exc:
+        logger.error("[rollup] brand=%s %s; could not cancel connection %s: %s", brand_label, reason, connection_id, exc)
+
+
+class _BrandDeadline:
+    """The time budget of one brand's run. When it expires the statement in flight is cancelled on the server."""
+
+    def __init__(self, brand_index: int, brand_label: str, connection_id: Optional[int], seconds: float) -> None:
+        self.expired = threading.Event()
+        self._args = (brand_index, brand_label, connection_id)
+        self.seconds = seconds
+        self._timer = threading.Timer(seconds, self._fire) if seconds > 0 else None
+        if self._timer is not None:
+            self._timer.daemon = True
+
+    def _fire(self) -> None:
+        self.expired.set()
+        brand_index, brand_label, connection_id = self._args
+        _cancel_server_query(brand_index, brand_label, connection_id,
+                             f"run exceeded its {self.seconds:.0f}s budget (INTENT_ROLLUP_BRAND_TIMEOUT_S)")
+
+    def __enter__(self):
+        if self._timer is not None:
+            self._timer.start()
+        return self
+
+    def __exit__(self, *_exc):
+        if self._timer is not None:
+            self._timer.cancel()
+        return False
+
+
+def _set_isolation(cursor, brand_label: str) -> None:
+    if ROLLUP_ISOLATION in ("", "DEFAULT"):
+        return
+    if ROLLUP_ISOLATION not in _ISOLATION_LEVELS:
+        logger.warning("[rollup] INTENT_ROLLUP_ISOLATION=%r is not an isolation level; the server default is used",
+                       ROLLUP_ISOLATION)
+        return
+    try:
+        cursor.execute(f"SET SESSION TRANSACTION ISOLATION LEVEL {ROLLUP_ISOLATION}")
+    except Exception as exc:   # never a reason to skip the rollups
+        logger.warning("[rollup] brand=%s could not set isolation %s: %s", brand_label, ROLLUP_ISOLATION, exc)
+
+
+def _catch_up(dates: List[date], now: datetime, brand_label: str) -> Tuple[List[date], datetime]:
+    """(dates to recompute this run, watermark to store when they succeed). A window longer than
+    ROLLUP_MAX_DAYS_PER_RUN is cut to its oldest days, and the watermark then points at the start of the next day
+    (plus the overlap _determine_affected_dates subtracts), so the next run continues exactly there."""
+    if len(dates) <= ROLLUP_MAX_DAYS_PER_RUN:
+        return dates, now
+    part = dates[:ROLLUP_MAX_DAYS_PER_RUN]
+    mark = datetime.combine(part[-1] + timedelta(days=1), datetime.min.time(), tzinfo=IST) + ROLLUP_OVERLAP
+    logger.info("[rollup] brand=%s catching up: %s of %s days this run (%s..%s); watermark moves to %s when they succeed",
+                brand_label, len(part), len(dates), part[0], part[-1], mark)
+    return part, mark
+
+
+# ---------------------------
 # Where the event rollups read from
 # ---------------------------
 @dataclass(frozen=True)
@@ -447,6 +557,8 @@ def _prepare_source(cursor, connection, dates: List[date]) -> _Source:
             _set_autocommit(connection, False)
         return _Source(_TEMP_EVENTS, _TEMP_CLICKS, True)
     except Exception as exc:
+        if _is_lost_connection(exc):
+            raise _ConnectionLost(exc) from exc
         if getattr(exc, "errno", None) in _TEMP_REFUSED_ERRNOS:
             _temp_unavailable = True
         logger.warning("[rollup] temporary-table copy not used (%s: %s)%s; reading the tables directly",
@@ -476,6 +588,8 @@ def _run_stage(stage_name, stage_fn, cursor, connection, dates, source: _Source,
         stage_fn(cursor, connection, dates, source)
         return True
     except Exception as exc:
+        if _is_lost_connection(exc):
+            raise _ConnectionLost(exc) from exc
         failure = exc
         if source.temp:
             logger.warning("[rollup %s] brand=%s failed on the temporary copy (%s); retrying on the real tables",
@@ -488,6 +602,8 @@ def _run_stage(stage_name, stage_fn, cursor, connection, dates, source: _Source,
                 stage_fn(cursor, connection, dates, _DIRECT)
                 return True
             except Exception as retry_exc:
+                if _is_lost_connection(retry_exc):
+                    raise _ConnectionLost(retry_exc) from retry_exc
                 failure = retry_exc
         logger.error("[rollup %s] brand=%s failed: %s", stage_name, brand_label, failure)
         return False
@@ -1876,6 +1992,7 @@ def run_rollups_for_brand(
     def _do_run(c, conn):
         run_started_at = time.monotonic()
         now = datetime.now(IST)
+        _set_isolation(c, brand_label)
 
         with _schema_lock:
             needs_schema_check = brand_index not in _schema_ensured_brands
@@ -1889,6 +2006,7 @@ def run_rollups_for_brand(
             "[rollup] brand=%s starting: watermark=%s affected_dates=%s (%s..%s)",
             brand_label, stored_watermark, len(dates), dates[0], dates[-1],
         )
+        dates, mark = _catch_up(dates, now, brand_label)
 
         signature = _change_signature(c) if _skip_unchanged_enabled() else None
         if (
@@ -1898,21 +2016,35 @@ def run_rollups_for_brand(
         ):
             # Nothing was added since a run that completed over these same dates, so the tables are already
             # right. The watermark still advances: the window is then measured from now, not from a stale mark.
-            update_pipeline_metadata_timestamp(c, conn, ROLLUP_METADATA_KEY, now)
+            update_pipeline_metadata_timestamp(c, conn, ROLLUP_METADATA_KEY, mark)
             logger.info(
                 "[rollup] brand=%s unchanged since the last complete run (dates=%s..%s); skipped, watermark advanced to %s",
-                brand_label, dates[0], dates[-1], now,
+                brand_label, dates[0], dates[-1], mark,
             )
             return
 
         any_failed = False
-        source = _prepare_source(c, conn, dates)
-        try:
-            for stage_name, stage_fn in _ROLLUP_STAGES:
-                if not _run_stage(stage_name, stage_fn, c, conn, dates, source, brand_label):
-                    any_failed = True
-        finally:
-            _release_source(c, conn, source)
+        connection_id = _connection_id(c)
+        with _BrandDeadline(brand_index, brand_label, connection_id, ROLLUP_BRAND_TIMEOUT_S) as deadline:
+            try:
+                source = _prepare_source(c, conn, dates)
+                try:
+                    for stage_name, stage_fn in _ROLLUP_STAGES:
+                        if deadline.expired.is_set():
+                            any_failed = True
+                            logger.warning("[rollup %s] brand=%s skipped: the run is out of time", stage_name, brand_label)
+                            continue
+                        if not _run_stage(stage_name, stage_fn, c, conn, dates, source, brand_label):
+                            any_failed = True
+                finally:
+                    _release_source(c, conn, source)
+            except _ConnectionLost as lost:
+                any_failed = True
+                logger.error("[rollup] brand=%s lost its database connection (%s); remaining stages skipped",
+                             brand_label, lost.__cause__)
+                if not deadline.expired.is_set():   # the deadline already cancelled it otherwise
+                    _cancel_server_query(brand_index, brand_label, connection_id,
+                                         "client gave up on a statement that may still be running")
 
         if any_failed:
             _last_run.pop(brand_index, None)
@@ -1921,14 +2053,14 @@ def run_rollups_for_brand(
                 "(window will be retried next run)", brand_label,
             )
         else:
-            update_pipeline_metadata_timestamp(c, conn, ROLLUP_METADATA_KEY, now)
+            update_pipeline_metadata_timestamp(c, conn, ROLLUP_METADATA_KEY, mark)
             if signature is not None:   # taken before the stages ran, so anything written meanwhile forces the next run
                 _last_run[brand_index] = (tuple(dates), signature)
             else:
                 _last_run.pop(brand_index, None)
             logger.info(
                 "[rollup] brand=%s watermark advanced to %s (duration=%.2fs)",
-                brand_label, now, time.monotonic() - run_started_at,
+                brand_label, mark, time.monotonic() - run_started_at,
             )
 
     if cursor is not None:

@@ -249,10 +249,20 @@ def test_a_privilege_refusal_switches_the_process_to_direct_reads_for_good():
 
 
 def test_any_other_failure_uses_direct_reads_for_this_run_only():
-    cursor = ScriptCursor(fail_on={"CREATE TEMPORARY": CONNECTION_LOST})
+    lock_wait = lambda: mysql_errors.DatabaseError(msg="Lock wait timeout exceeded", errno=1205)
+    cursor = ScriptCursor(fail_on={"CREATE TEMPORARY": lock_wait})
     assert rollups._prepare_source(cursor, Conn(), WINDOW) is rollups._DIRECT
     assert rollups._temp_unavailable is False
     assert any(c[0].startswith("DROP TEMPORARY") for c in cursor.calls[-2:])        # half-made tables are cleaned up
+
+
+def test_a_lost_connection_during_the_copy_stops_the_run_instead_of_reading_directly():
+    # The connection is dead and the copy may still be running on the server: the caller cancels it and stops
+    # (tests/test_rollup_lanes_and_catchup.py). Reading directly on the dead connection could only fail again.
+    cursor = ScriptCursor(fail_on={"CREATE TEMPORARY": CONNECTION_LOST})
+    with pytest.raises(rollups._ConnectionLost):
+        rollups._prepare_source(cursor, Conn(), WINDOW)
+    assert rollups._temp_unavailable is False
 
 
 def run_event_stages(source):

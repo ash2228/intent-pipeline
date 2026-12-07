@@ -13,11 +13,13 @@ tables. It no longer reads MongoDB.
 
 import os
 import queue
+import threading
+import time
 import traceback
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from datetime import datetime
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 from flask import jsonify, request
 
@@ -101,6 +103,62 @@ def _process_mapped_brand(
 
 
 # ---------------------------
+# Per-brand lanes
+# ---------------------------
+# Every brand runs in its own lane: at most one run per brand at a time, on a long-lived pool shared by all brands.
+# A brand whose previous run is still going skips this slot, alone; the others start as usual. The scheduled job
+# only dispatches and returns, so a slow brand never holds back the next slot of the other brands. Each brand's
+# run has its own time budget (INTENT_ROLLUP_BRAND_TIMEOUT_S, enforced in pipeline/rollups.py).
+_lanes_lock = threading.Lock()
+_lanes: Dict[str, Tuple[Future, float]] = {}   # brand db name -> (its latest run, monotonic start)
+_lane_pool: Optional[ThreadPoolExecutor] = None
+_lane_pool_size = 0
+
+
+def _pool(size: int) -> ThreadPoolExecutor:
+    global _lane_pool, _lane_pool_size
+    if _lane_pool is None or _lane_pool_size != size:
+        old = _lane_pool
+        _lane_pool = ThreadPoolExecutor(max_workers=size, thread_name_prefix="rollup-brand")
+        _lane_pool_size = size
+        if old is not None:
+            old.shutdown(wait=False)   # runs already on it finish; new runs go to the new pool
+    return _lane_pool
+
+
+def _brand_lane(mongo_brand_id: str, db_database_value: str, job_id: Optional[str]) -> None:
+    started = time.monotonic()
+    try:
+        _process_mapped_brand(mongo_brand_id, db_database_value, job_id)
+    except Exception as e:
+        logger.error(f"❌ Failed processing brand {db_database_value}: {e}")
+        traceback.print_exc()
+        raise
+    finally:
+        log_db_connection_metrics(f"DB_CONNECTION_METRICS_BRAND_FUTURE_DONE brand={db_database_value}")
+        logger.info(f"[lanes] brand={db_database_value} finished in {time.monotonic() - started:.1f}s")
+
+
+def dispatch_brands(intent_db_map: Dict[str, str], job_id: str, max_workers: int) -> Dict[str, Future]:
+    """Starts a run for every brand that has none in progress. Returns the runs started now."""
+    pool = _pool(max_workers)
+    started: Dict[str, Future] = {}
+    with _lanes_lock:
+        for mongo_brand_id, db_database_value in intent_db_map.items():
+            current = _lanes.get(db_database_value)
+            if current is not None and not current[0].done():
+                logger.warning(
+                    f"[lanes] brand={db_database_value} is still running its previous run "
+                    f"({time.monotonic() - current[1]:.0f}s); it skips this slot, the other brands are not affected"
+                )
+                continue
+            future = pool.submit(_brand_lane, mongo_brand_id, db_database_value, job_id)
+            _lanes[db_database_value] = (future, time.monotonic())
+            started[db_database_value] = future
+    return started
+
+
+# ---------------------------
 # Job runner
 # ---------------------------
 def run_data_pipeline():
@@ -163,29 +221,18 @@ def run_data_pipeline():
             f" (MAX_CONCURRENT_BRANDS={max_concurrent_brands})"
         )
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            logger.info(f"🚀 Starting {len(intent_db_map)} brand worker threads...")
-            futures = {
-                executor.submit(_process_mapped_brand, mongo_brand_id, db_database_value, job_id): (
-                    mongo_brand_id,
-                    db_database_value,
-                )
-                for mongo_brand_id, db_database_value in intent_db_map.items()
-            }
-            for fut in as_completed(futures):
-                mongo_brand_id, db_database_value = futures[fut]
-                try:
-                    fut.result()
-                    logger.info(f"✅ Successfully completed brand: {db_database_value}")
-                except Exception as e:
-                    logger.error(f"❌ Failed processing brand {db_database_value}: {e}")
-                    traceback.print_exc()
-                finally:
-                    log_db_connection_metrics(
-                        f"DB_CONNECTION_METRICS_BRAND_FUTURE_DONE brand={db_database_value}"
-                    )
+        started = dispatch_brands(intent_db_map, job_id, max_workers)
+        logger.info(f"🚀 Started {len(started)} brand run(s): {sorted(started)}")
 
-        logger.info("🏁 All brand worker threads have returned.")
+        if manual_run_id:
+            # A manual trigger reports completion to the pipeline manager, so it waits for the runs it started.
+            wait(list(started.values()))
+            for name, fut in started.items():
+                if fut.exception() is None:
+                    logger.info(f"✅ Successfully completed brand: {name}")
+            logger.info("🏁 All brand runs started by this trigger have returned.")
+        else:
+            logger.info("🏁 Brand runs dispatched; each brand finishes on its own (see [lanes] lines).")
 
         end = aws_background.now_ist()
         dur = (end - job_start_time).total_seconds()
