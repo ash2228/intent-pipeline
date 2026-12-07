@@ -10,6 +10,13 @@ services:
     container_name: intent-data-aggregation
     env_file:
       - .env
+    environment:
+      # Rollup statements read without row locks (READ COMMITTED, pipeline/rollups.py), so a long one only costs
+      # database CPU; a catch-up day of a large brand needs more than the 120 s default. Applies to this container
+      # only (the Kafka worker keeps 120 s). Each brand run is still bounded by its own budget, kept under the
+      # 15-minute schedule; when it runs out the statement in flight is cancelled on the server.
+      DB_READ_TIMEOUT_S: ${INTENT_AGGREGATION_DB_READ_TIMEOUT_S:-480}
+      INTENT_ROLLUP_BRAND_TIMEOUT_S: ${INTENT_ROLLUP_BRAND_TIMEOUT_S:-780}
     restart: always
     # Resource isolation for the shared 4 GiB host: no swap spill (memswap_limit == mem_limit),
     # a CPU ceiling and a PID cap.

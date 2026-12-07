@@ -538,6 +538,7 @@ def _prepare_source(cursor, connection, dates: List[date]) -> _Source:
     if os.environ.get("INTENT_ROLLUP_SOURCE", "auto").strip().lower() == "direct" or _temp_unavailable:
         return _DIRECT
     start, end = _window_bounds(dates)
+    copy_started = time.monotonic()
     try:
         connection.commit()
         _set_autocommit(connection, True)
@@ -555,6 +556,7 @@ def _prepare_source(cursor, connection, dates: List[date]) -> _Source:
                 "FROM click_events WHERE occurred_at >= %s AND occurred_at < %s", (start, end))
         finally:
             _set_autocommit(connection, False)
+        logger.info("[rollup] temporary copy of %s..%s made in %.1fs", start.date(), end.date(), time.monotonic() - copy_started)
         return _Source(_TEMP_EVENTS, _TEMP_CLICKS, True)
     except Exception as exc:
         if _is_lost_connection(exc):
@@ -584,10 +586,14 @@ def _release_source(cursor, connection, source: _Source) -> None:
 def _run_stage(stage_name, stage_fn, cursor, connection, dates, source: _Source, brand_label: str) -> bool:
     """Runs one rollup stage. If it fails while reading the temporary copies, it is retried once against the
     real tables, which is what it always did. Returns whether the stage succeeded."""
+    started = time.monotonic()
     try:
         stage_fn(cursor, connection, dates, source)
+        logger.info("[rollup %s] brand=%s done in %.1fs", stage_name, brand_label, time.monotonic() - started)
         return True
     except Exception as exc:
+        logger.warning("[rollup %s] brand=%s failed after %.1fs: %s", stage_name, brand_label,
+                       time.monotonic() - started, str(exc)[:160])
         if _is_lost_connection(exc):
             raise _ConnectionLost(exc) from exc
         failure = exc
